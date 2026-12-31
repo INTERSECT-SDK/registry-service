@@ -1,7 +1,6 @@
 from uuid import uuid4
 
-CLIENT_PREFIX = 'CLIENT_'
-"""This is a unique prefix which Services cannot reserve for themselves. This is used to construct the Client equivalent of the 'service_name' (for topic routing) and appropriate permissions."""
+from ..core.definitions import CLIENT_PREFIX
 
 
 def generate_client_name() -> str:

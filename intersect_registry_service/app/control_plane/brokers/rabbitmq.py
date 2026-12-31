@@ -30,6 +30,7 @@ import json
 import urllib3
 
 from ...core.definitions import (
+    CLIENT_PREFIX,
     INTERSECT_MESSAGE_EXCHANGE,
     INTERSECT_MESSAGE_TYPES,
 )
@@ -39,7 +40,6 @@ from ...utils.broker_credentials import (
     get_broker_username,
     make_broker_password,
 )
-from ...utils.client_name_generator import CLIENT_PREFIX
 from ..get_queue_name import get_queue_name_prefix
 from . import AbstractBrokerHandler
 

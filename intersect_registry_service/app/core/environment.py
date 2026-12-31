@@ -11,8 +11,6 @@ from pydantic_settings import (
 from .definitions import (
     HIERARCHY_REGEX,
     BrokerProtocol,
-    get_raw_protocol,
-    get_uri_path,
 )
 
 LogLevel = Literal['CRITICAL', 'FATAL', 'ERROR', 'WARNING', 'WARN', 'INFO', 'DEBUG']
@@ -204,13 +202,12 @@ class Settings(BaseSettings):
     - https://mysubdomain.mydomain.org/proxy_path/ for a production setup where the management API is behind a reverse proxy
     """
 
-    @cached_property
-    def broker_client_uri(self) -> str:
-        return f'{get_raw_protocol(self.BROKER_PROTOCOL, bool(self.BROKER_TLS_CERT))}://{self.BROKER_CLIENT_USERNAME}:{self.BROKER_CLIENT_PASSWORD}@{self.BROKER_HOST}:{self.BROKER_PORT}{get_uri_path(self.BROKER_PROTOCOL)}'
+    MINIO_HOST: str = ''
+    """Host of the MINIO instance which Services and Clients should use for large messages. If empty, they will not be able to use MINIO."""
+    MINIO_PORT: PositiveInt = 9000
+    MINIO_USERNAME: str = ''
+    MINIO_PASSWORD: str = ''
 
-    ### DATABASE ###
-
-    # advisable to use separate env variables for each, to make deployment engineers' lives easier
     POSTGRESQL_USERNAME: str
     POSTGRESQL_PASSWORD: str
     POSTGRESQL_HOST: str
@@ -230,6 +227,14 @@ class Settings(BaseSettings):
 
     It's plausible that we may not be able to autorun migrations ourselves, in which case this can safely be set to False.
     """
+
+    @model_validator(mode='after')
+    def check_minio_variables(self) -> Self:
+        """Credentials are necessary if there is a MINIO instance to use."""
+        if self.MINIO_HOST and not (self.MINIO_USERNAME and self.MINIO_PASSWORD):
+            msg = 'MINIO_HOST requires MINIO_USERNAME and MINIO_PASSWORD to be set'
+            raise ValueError(msg)
+        return self
 
     @model_validator(mode='after')
     def check_auth_implementation_variables(self) -> Self:

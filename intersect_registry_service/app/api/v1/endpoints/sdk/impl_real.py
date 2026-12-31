@@ -3,14 +3,17 @@
 from typing import Annotated
 
 from fastapi import APIRouter, HTTPException, Query, Request, Security
+from intersect_sdk_common import IntersectConfig
 from sqlalchemy.exc import NoResultFound
 from sqlmodel import Session, select
 
 from .....core.environment import settings
+from .....models.broker import Broker
 from .....models.service import Service
+from .....utils.broker_credentials import get_broker_username
 from .....utils.client_name_generator import generate_client_name
 from ...api_key import api_key_header
-from .definitions import ControlPlaneConfig, IntersectClientConfig, IntersectConfig
+from .definitions import make_config
 
 router = APIRouter()
 
@@ -29,27 +32,21 @@ async def service_config(
 ) -> IntersectConfig:
     with Session(req.app.state.db) as session:
         statement = (
-            select(Service)
+            select(Broker)
+            .join(Service)
             .where(Service.service_name == service_name, Service.api_key == api_key)
             .limit(1)
         )
         try:
-            session.exec(statement).one()
+            broker_password = session.exec(statement).one().broker_password
         except NoResultFound:  # don't need to check for multiple because of DB constraints
             raise HTTPException(  # noqa: B904
                 status_code=403,
                 detail=f"Service namespace '{service_name}' either has not been registered yet or you have sent an invalid API key. You will need to manually register the key in the UI if it has not been registered yet.",
             )
 
-    return IntersectConfig(
-        system_name=settings.SYSTEM_NAME,
-        brokers=[
-            ControlPlaneConfig(
-                protocol=settings.BROKER_PROTOCOL,
-                uri='iwillconstructthislater',
-                tls=settings.BROKER_TLS_CERT,
-            ),
-        ],
+    return make_config(
+        service_name, get_broker_username(service_name), broker_password, is_root=False
     )
 
 
@@ -60,19 +57,13 @@ async def service_config(
 )
 async def client_config(
     api_key: Annotated[str, Security(api_key_header)],
-) -> IntersectClientConfig:
+) -> IntersectConfig:
     if api_key != settings.BROKER_CLIENT_API_KEY:
         raise HTTPException(status_code=403, detail='Invalid API key in Authorization header')
 
-    client_name = generate_client_name()
-    return IntersectClientConfig(
-        system_name=settings.SYSTEM_NAME,
-        brokers=[
-            ControlPlaneConfig(
-                protocol=settings.BROKER_PROTOCOL,
-                uri=settings.broker_client_uri,
-                tls=settings.BROKER_TLS_CERT,
-            ),
-        ],
-        client_name=client_name,
+    return make_config(
+        generate_client_name(),
+        settings.BROKER_CLIENT_USERNAME,
+        settings.BROKER_CLIENT_PASSWORD,
+        is_root=False,
     )

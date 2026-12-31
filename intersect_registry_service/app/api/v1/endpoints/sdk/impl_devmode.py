@@ -2,13 +2,14 @@
 
 from typing import Annotated
 
-from fastapi import APIRouter, HTTPException, Security
+from fastapi import APIRouter, HTTPException, Query, Security
+from intersect_sdk_common import IntersectConfig
 
-from .....core.definitions import get_raw_protocol, get_uri_path
+from .....core.definitions import ServiceName
 from .....core.environment import settings
 from .....utils.client_name_generator import generate_client_name
 from ...api_key import api_key_header
-from .definitions import ControlPlaneConfig, IntersectClientConfig, IntersectConfig
+from .definitions import make_config
 
 router = APIRouter()
 
@@ -21,23 +22,16 @@ router = APIRouter()
     ),
 )
 async def debug_service_config(
+    service_name: Annotated[ServiceName, Query()],
     api_key: Annotated[str, Security(api_key_header)],
 ) -> IntersectConfig:
     if api_key != settings.DEVELOPMENT_API_KEY:
         raise HTTPException(status_code=403, detail='Invalid API key in Authorization header')
 
     # in Debug mode, we will just use the root broker credentials, and not worry about using a different user
-    root_broker_uri = f'{get_raw_protocol(settings.BROKER_PROTOCOL, bool(settings.BROKER_TLS_CERT))}://{settings.BROKER_ROOT_USERNAME}:{settings.BROKER_ROOT_PASSWORD}@{settings.BROKER_HOST}:{settings.BROKER_PORT}{get_uri_path(settings.BROKER_PROTOCOL)}'
 
-    return IntersectConfig(
-        system_name=settings.SYSTEM_NAME,
-        brokers=[
-            ControlPlaneConfig(
-                protocol=settings.BROKER_PROTOCOL,
-                uri=root_broker_uri,
-                tls=settings.BROKER_TLS_CERT,
-            ),
-        ],
+    return make_config(
+        service_name, settings.BROKER_ROOT_USERNAME, settings.BROKER_ROOT_PASSWORD, is_root=True
     )
 
 
@@ -48,21 +42,14 @@ async def debug_service_config(
 )
 async def client_config_debug(
     api_key: Annotated[str, Security(api_key_header)],
-) -> IntersectClientConfig:
+) -> IntersectConfig:
     if api_key != settings.BROKER_CLIENT_API_KEY:
         raise HTTPException(status_code=403, detail='Invalid API key in Authorization header')
 
     # in Debug mode, we will just use the root broker credentials, and not worry about using a different user
-    root_broker_uri = f'{get_raw_protocol(settings.BROKER_PROTOCOL, bool(settings.BROKER_TLS_CERT))}://{settings.BROKER_ROOT_USERNAME}:{settings.BROKER_ROOT_PASSWORD}@{settings.BROKER_HOST}:{settings.BROKER_PORT}{get_uri_path(settings.BROKER_PROTOCOL)}'
-    client_name = generate_client_name()
-    return IntersectClientConfig(
-        system_name=settings.SYSTEM_NAME,
-        brokers=[
-            ControlPlaneConfig(
-                protocol=settings.BROKER_PROTOCOL,
-                uri=root_broker_uri,
-                tls=settings.BROKER_TLS_CERT,
-            ),
-        ],
-        client_name=client_name,
+    return make_config(
+        generate_client_name(),
+        settings.BROKER_ROOT_USERNAME,
+        settings.BROKER_ROOT_PASSWORD,
+        is_root=True,
     )

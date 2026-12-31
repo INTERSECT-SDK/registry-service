@@ -17,6 +17,7 @@ dependencies = [
   "fastapi-csrf-protect>=1.0.2",
   "fastapi-login>=1.10.3",
   "httpx>=0.28.1",
+  "intersect-sdk-common==0.10.0a3",
   "jinja2>=3.1.6",
   "minio>=7.2.15",
   "paho-mqtt>=2.1.0",
@@ -121,6 +122,8 @@ ignore = [
   'N999',   # allow generated module names
 ]
 'tests/*' = [
+  'S105',   # don't care about credentials in tests
+  'S603',   # tests need to start the application
   'S101',   # allow assert statements in tests
   'S106',   # don't care about credentials in tests
   'S311',   # don't care about cryptographic security in tests
