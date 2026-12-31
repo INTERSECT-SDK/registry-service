@@ -12,9 +12,11 @@ class ConfigurationManager:
 
     def initialize_broker(self, settings: Settings) -> None:
         self.protocol_handler.initialize_broker()
-        self.broker_handler.initialize_broker(
-            settings.BROKER_CLIENT_USERNAME, settings.BROKER_CLIENT_PASSWORD
-        )
+        if not settings.DEVELOPMENT_API_KEY:
+            # in development mode everybody uses the root user, so don't create users with limited privileges
+            self.broker_handler.initialize_broker(
+                settings.BROKER_CLIENT_USERNAME, settings.BROKER_CLIENT_PASSWORD
+            )
 
     def add_service(self, service_name: str) -> tuple[str, str]:
         """Returns: generated username and password for the broker, to be used with that service"""

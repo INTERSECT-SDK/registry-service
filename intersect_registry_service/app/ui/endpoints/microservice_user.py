@@ -9,7 +9,7 @@ from sqlmodel import Session, col, select
 
 from ...auth import session_manager
 from ...auth.definitions import USER
-from ...core.definitions import HIERARCHY_REGEX
+from ...core.definitions import HIERARCHY_REGEX, ServiceName
 from ...core.environment import settings
 from ...core.log_config import logger
 from ...models.broker import Broker
@@ -73,7 +73,7 @@ async def microservice_user_page(
 @router.post('/')
 async def add_new_service(
     request: Request,
-    service_name: Annotated[str, Form(pattern=HIERARCHY_REGEX)],
+    service_name: Annotated[ServiceName, Form()],
     csrf_token: Annotated[str, Form(alias='csrf-token')],
     user: Annotated[USER, Depends(session_manager)],
     csrf_protect: Annotated[CsrfProtect, Depends()],

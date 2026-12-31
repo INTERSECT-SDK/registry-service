@@ -1,50 +1,46 @@
-from typing import Annotated, Literal
+"""Builds the response for the SDK.
 
-from pydantic import BaseModel, Field
+The response type is defined by intersect-sdk-common, so that it's always the same type which the SDK validates.
+"""
 
-from .....core.definitions import BrokerProtocol
+from intersect_sdk_common import (
+    ControlPlaneConfig,
+    DataStoreConfig,
+    DataStoreConfigMap,
+    IntersectConfig,
+)
 
-
-class ControlPlaneConfig(BaseModel):
-    """The configuration used by the INTERSECT-SDK control plane"""
-
-    protocol: BrokerProtocol
-    """Explicitly separating out the protocol allows us to do control flow parsing on the SDK"""
-    uri: str
-    """This is the fully qualified URI to connect to the broker. Will include the protocol, host, port, username, password, path, and any query parameters."""
-    tls: str | None = None
-    """The TLS certificate, which may or may not exist."""
+from .....core.environment import settings
 
 
-class MinioConfig(BaseModel):
-    """MINIO-specific config"""
+def make_config(
+    service_name: str, broker_username: str, broker_password: str, *, is_root: bool
+) -> IntersectConfig:
+    """Combine credentials with the parts of the configuration which are identical for everybody.
 
-    type: Literal['minio']
-    """Basic discriminator type for control flow logic"""
-    url: str
-    """This is the fully qualified URL to connect to the MINIO instance. Will include the protocol, host, port, username, and password."""
-
-
-DataPlaneConfig = Annotated[MinioConfig, Field(discriminator='type')]
-"""The configuration used by the INTERSECT-SDK data plane"""
-
-
-class IntersectConfig(BaseModel):
-    """The response type used by INTERSECT-SDK Services and Clients to understand how to connect to the INTERSECT ecosystem.
-
-    The values returned from this response can be potentially rotated, so you should NOT attempt to utilize the values cached on the microservice/client unless this server gives you the go-ahead.
+    The credentials can be rotated at any time, so the SDK should request a new configuration if they stop working.
     """
-
-    system_name: str
-    """The system namespacing of these credentials. Important for various interactions on both the control plane and the data plane."""
-    brokers: Annotated[list[ControlPlaneConfig], Field(min_length=1)]
-    """List of control plane configurations the SDK should use."""
-    data_stores: list[DataPlaneConfig] = []
-    """List of data plane configurations the SDK should use."""
-
-
-class IntersectClientConfig(IntersectConfig):
-    """Response type used by INTERSECT-SDK Clients to understand how to connect to the INTERSECT ecosystem"""
-
-    client_name: str
-    """A randomly-generated temporary name, unique to your Client."""
+    return IntersectConfig(
+        service_name=service_name,
+        broker=ControlPlaneConfig(
+            protocol=settings.BROKER_PROTOCOL,
+            system_name=settings.SYSTEM_NAME,
+            username=broker_username,
+            password=broker_password,
+            host=settings.BROKER_HOST,
+            port=settings.BROKER_PORT,
+            is_root=is_root,
+        ),
+        data_stores=DataStoreConfigMap(
+            minio=[
+                DataStoreConfig(
+                    username=settings.MINIO_USERNAME,
+                    password=settings.MINIO_PASSWORD,
+                    host=settings.MINIO_HOST,
+                    port=settings.MINIO_PORT,
+                )
+            ]
+            if settings.MINIO_HOST
+            else []
+        ),
+    )

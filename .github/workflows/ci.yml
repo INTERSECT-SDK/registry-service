@@ -1,0 +1,97 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    name: Ruff, MyPy, codespell
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - name: Setup UV
+        uses: astral-sh/setup-uv@v7
+        with:
+          python-version: "3.12"
+      - name: Install dependencies
+        run: uv sync --locked
+      - name: Run linters and type checks
+        run: |
+          uv run ruff format --check
+          uv run ruff check
+          uv run mypy intersect_registry_service
+          uv run codespell
+
+  test-unit:
+    name: Unit tests
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.12", "3.13"]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - name: Setup UV
+        uses: astral-sh/setup-uv@v7
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Install dependencies
+        run: uv sync --locked
+      - name: Run tests
+        run: uv run pytest tests/unit/
+
+  test-integration:
+    name: Integration tests with RabbitMQ and PostgreSQL
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.12", "3.13"]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - name: Setup UV
+        uses: astral-sh/setup-uv@v7
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Install dependencies
+        run: uv sync --locked
+      - name: Start backing services
+        run: docker compose up -d --wait broker database
+      - name: Run tests
+        run: uv run pytest tests/integration/
+      - name: Show logs of the backing services
+        if: failure()
+        run: docker compose logs broker database
+
+  # images are only published after merging, so make sure that they work before that
+  image:
+    name: Build and start container image
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - name: Build image
+        run: docker build -t registry-service:ci .
+      - name: Start backing services
+        run: docker compose up -d --wait broker database
+      - name: Start image
+        run: |
+          docker run -d --name registry-service --network host --env-file .env.docker-example \
+            -e BROKER_HOST=127.0.0.1 \
+            -e BROKER_MANAGEMENT_URI=http://127.0.0.1:15672 \
+            -e POSTGRESQL_HOST=127.0.0.1 \
+            registry-service:ci
+          curl --fail --silent --show-error --retry 30 --retry-delay 1 --retry-all-errors http://127.0.0.1:8000/api/v1/ping
+      - name: Show logs of the image
+        if: failure()
+        run: docker logs registry-service

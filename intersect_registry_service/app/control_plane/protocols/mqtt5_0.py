@@ -7,7 +7,7 @@ class Mqtt5ProtocolHandler(AbstractProtocolHandler):
         self.settings = settings
 
     def initialize_broker(self) -> None:
-        raise NotImplementedError
+        """MQTT has no concept of exchanges, so there is nothing to create."""
 
     def initialize_service_config(self, service_name: str) -> None:
         raise NotImplementedError
