@@ -77,6 +77,16 @@ def get_config(client: httpx.Client, kind: str, key: str, **params: str) -> Inte
     return IntersectConfig.model_validate_json(response.content)
 
 
+def broker_connection(config: IntersectConfig) -> pika.BlockingConnection:
+    return pika.BlockingConnection(
+        pika.ConnectionParameters(
+            host=config.broker.host,
+            port=config.broker.port,
+            credentials=pika.PlainCredentials(config.broker.username, config.broker.password),
+        )
+    )
+
+
 DEV = {'DEVELOPMENT_API_KEY': 'dev-key', 'ALEMBIC_RUN_MIGRATIONS': 'false'}
 
 
@@ -159,14 +169,18 @@ with Session(create_engine(settings.postgres_url)) as session:
 """
 
 
+def register_service(name: str) -> None:
+    subprocess.run(
+        [sys.executable, '-c', REGISTER_SERVICE.replace('sys.argv.pop()', repr(name))],
+        cwd=ROOT,
+        env=ENV,
+        check=True,
+    )
+
+
 def test_normal_mode_gives_credentials_which_the_broker_accepts() -> None:
     with run_registry(8104) as client:
-        subprocess.run(
-            [sys.executable, '-c', REGISTER_SERVICE.replace('sys.argv.pop()', repr(SERVICE))],
-            cwd=ROOT,
-            env=ENV,
-            check=True,
-        )
+        register_service(SERVICE)
         service = get_config(client, 'service', 'service-key', service_name=SERVICE)
         sdk_client = get_config(client, 'client', 'client-key')
         assert service.service_name == SERVICE
@@ -175,18 +189,90 @@ def test_normal_mode_gives_credentials_which_the_broker_accepts() -> None:
             assert config.broker.system_name == SYSTEM
             # the registry service configures queues, not the SDK
             assert config.broker.is_root is False
-            pika.BlockingConnection(
-                pika.ConnectionParameters(
-                    host=config.broker.host,
-                    port=config.broker.port,
-                    credentials=pika.PlainCredentials(
-                        config.broker.username, config.broker.password
-                    ),
-                )
-            ).close()
+            broker_connection(config).close()
 
         for name, key in ((SERVICE, 'wrong'), ('not-registered', 'service-key')):
             response = client.get(
                 '/sdk/service_config', params={'service_name': name}, headers={'Authorization': key}
             )
             assert response.status_code == 403
+
+
+EXCHANGE = 'intersect-messages'
+
+
+def test_broker_permissions() -> None:
+    """Do what the SDK does with the credentials we give it, and make sure that applications are isolated from each other."""
+    service_name, other_name = 'registry-test-permissions', 'registry-test-other'
+    with run_registry(8105) as client:
+        register_service(service_name)
+        register_service(other_name)
+        service = get_config(client, 'service', 'service-key', service_name=service_name)
+        sdk_client = get_config(client, 'client', 'client-key')
+        service_topic = f'{SYSTEM}.{service_name}'
+        client_topic = f'{SYSTEM}.{sdk_client.service_name}'
+        other_topic = f'{SYSTEM}.{other_name}'
+
+        with (
+            broker_connection(service) as service_conn,
+            broker_connection(sdk_client) as client_conn,
+        ):
+            # services use the queues which were created when they were registered
+            channel = service_conn.channel()
+            for kind, topic in (
+                ('request', f'{service_topic}.request'),
+                ('response', f'{service_topic}.response'),
+                ('events', f'{other_topic}.events.Capability.event'),
+            ):
+                queue = f'SVC_{service_name}-{kind}'
+                channel.queue_declare(queue, passive=True, durable=True)
+                channel.queue_bind(queue, EXCHANGE, topic)
+                channel.queue_purge(queue)
+
+            # clients use temporary queues
+            client_channel = client_conn.channel()
+            client_queue = client_channel.queue_declare('', exclusive=True).method.queue
+            for topic in (f'{client_topic}.response', f'{service_topic}.events.Capability.event'):
+                client_channel.queue_bind(client_queue, EXCHANGE, topic)
+
+            client_channel.confirm_delivery()
+            client_channel.basic_publish(EXCHANGE, f'{service_topic}.request', b'request')
+            assert channel.basic_get(f'SVC_{service_name}-request', auto_ack=True)[2] == b'request'
+            channel.confirm_delivery()
+            for topic in (
+                f'{client_topic}.response',
+                f'{service_topic}.events.Capability.event',
+                f'{service_topic}.lifecycle',
+            ):
+                channel.basic_publish(EXCHANGE, topic, topic.encode())
+            for topic in (f'{client_topic}.response', f'{service_topic}.events.Capability.event'):
+                assert client_channel.basic_get(client_queue, auto_ack=True)[2] == topic.encode()
+
+            def forbidden(connection: pika.BlockingConnection, action: str, *args: object) -> None:
+                forbidden_channel = connection.channel()
+                forbidden_channel.confirm_delivery()
+                with pytest.raises(pika.exceptions.ChannelClosedByBroker) as ex:
+                    getattr(forbidden_channel, action)(*args)
+                assert ex.value.reply_code == 403
+
+            # reading messages of others
+            own_queue = f'SVC_{service_name}-events'
+            for kind in ('request', 'response'):
+                forbidden(service_conn, 'basic_get', f'SVC_{other_name}-{kind}')
+                forbidden(client_conn, 'basic_get', f'SVC_{other_name}-{kind}')
+                forbidden(service_conn, 'queue_bind', own_queue, EXCHANGE, f'{other_topic}.{kind}')
+                forbidden(
+                    client_conn, 'queue_bind', client_queue, EXCHANGE, f'{other_topic}.{kind}'
+                )
+            for wildcard in ('#', '*.*.request', f'{SYSTEM}.#'):
+                forbidden(service_conn, 'queue_bind', own_queue, EXCHANGE, wildcard)
+                forbidden(client_conn, 'queue_bind', client_queue, EXCHANGE, wildcard)
+            # pretending to be others
+            for kind in ('events.Capability.event', 'lifecycle'):
+                forbidden(service_conn, 'basic_publish', EXCHANGE, f'{other_topic}.{kind}', b'')
+                forbidden(client_conn, 'basic_publish', EXCHANGE, f'{other_topic}.{kind}', b'')
+            # creating or deleting things
+            forbidden(service_conn, 'queue_declare', 'new-queue')
+            forbidden(client_conn, 'queue_declare', 'new-queue')
+            forbidden(service_conn, 'queue_delete', f'SVC_{other_name}-request')
+            forbidden(service_conn, 'exchange_delete', EXCHANGE)

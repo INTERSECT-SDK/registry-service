@@ -18,7 +18,7 @@ MESSAGE_TYPE is enough to determine how a message can be handled.
 
 Rules:
     - everything uses the same exchange (may change this for MQTT)
-    - configuration is always done on the Registry Service
+    - configuration is always done on the Registry Service, except for the temporary queues of Clients
     - {SYSTEM}.{SERVICE} is a sufficient URI to a given microservice
     - Anyone can write to a Service or Client's request/response channel, but only that entity may read it.
     - Anyone can read a Service's events channel, but only that Service may write to it.
@@ -48,6 +48,9 @@ RABBITMQ_VHOST = '%2F'
 
 CLIENT_PERMISSIONS_REGEX = f'{CLIENT_PREFIX}[0-9a-f-]{{36}}'
 """This is a Client's 'service name', but they are dynamically and automatically generated at runtime."""
+
+TEMPORARY_QUEUES_REGEX = r'amq\.gen-.*'
+"""Names which RabbitMQ generates for queues if the creator doesn't specify one."""
 
 
 class RabbitMQHandler(AbstractBrokerHandler):
@@ -279,25 +282,28 @@ class RabbitMQHandler(AbstractBrokerHandler):
     def _get_rmq_permissions(self, service_or_prefix: str, is_service: bool) -> str:
         """Note contrast to TOPIC permissions
 
-        The name regex matches the names of the queues.
+        The regexes match the names of queues and exchanges.
 
-        Configure: COMPLETELY disabled, as it would only used for:
-            - non-passive exchange.declare
-            - non-passive queue.declare
-            - queue.delete
-            - exchange.delete
-        These are always managed by the Registry Service.
+        Configure: needed for creating or deleting queues and exchanges.
+            - Services: completely disabled, their queues are managed by the Registry Service
+            - Clients: only temporary queues. The broker generates their name, and only the connection which created one can use it.
 
         Write: allow all by default (keep in mind: this is writing to OTHER queues).
-        Read: your queues only
+        Read: your queues only, and the INTERSECT exchange. The latter is needed for binding a queue to a topic, the topic permissions determine which topics are allowed.
 
         NOTE: clients can technically read and write to any queue of any other client, beware. WONTFIX because Clients should generally not be used in production.
         """
         regex_prefix = get_queue_name_prefix(service_or_prefix, is_service)
+        readable = [
+            f'{regex_prefix}({"|".join(INTERSECT_MESSAGE_TYPES)})',
+            INTERSECT_MESSAGE_EXCHANGE,
+        ]
+        if not is_service:
+            readable.append(TEMPORARY_QUEUES_REGEX)
         body = {
-            'configure': '^$',
+            'configure': '^$' if is_service else f'^{TEMPORARY_QUEUES_REGEX}$',
             'write': '.*',
-            'read': f'^{regex_prefix}({"|".join(INTERSECT_MESSAGE_TYPES)})',
+            'read': f'^({"|".join(readable)})$',
         }
         return json.dumps(body)
 
@@ -310,19 +316,16 @@ class RabbitMQHandler(AbstractBrokerHandler):
 
         Exchange: self-explanatory, don't send messages to non-INTERSECT services
         TOPIC read: You can subscribe to your own request/response messages, and are allowed to subscribe to any event.
-        TOPIC write: You can publish your own event messages, and can publish to any request/response channel.
+        TOPIC write: You can publish your own event and lifecycle messages, and can publish to any request/response channel.
 
         NOTE: clients can technically read and write to any topic of any other client, beware. WONTFIX because Clients should generally not be used in production.
         """
+        own_topics = rf'{self.system_name}\.{service_or_prefix}'
+        # when subscribing, a part can be the wildcard "*", but not "#", as that one also matches multiple parts
+        any_topics = r'[^.#]+\.[^.#]+'
         body = {
             'exchange': INTERSECT_MESSAGE_EXCHANGE,
-            'write': (
-                rf'^({self.system_name}\.{service_or_prefix}\.events\.?)'
-                r'|([a-z0-9-]+\.[a-z0-9-]+\.(request|response)\.?)*'
-            ),
-            'read': (
-                rf'^({self.system_name}\\.{service_or_prefix}\\.(request|response)\\.?)'
-                r'|([a-z0-9-]+\\.[a-z0-9-]+\\.events\\.?)*'
-            ),
+            'write': rf'^({own_topics}\.(events|lifecycle)|{any_topics}\.(request|response))(\.|$)',
+            'read': rf'^({own_topics}\.(request|response)|{any_topics}\.events)(\.|$)',
         }
         return json.dumps(body)
