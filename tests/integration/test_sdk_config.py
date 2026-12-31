@@ -6,15 +6,17 @@ Set POSTGRESQL_PORT if your database does not use the default port.
 """
 
 import os
+import re
 import subprocess
 import sys
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
 import httpx
 import pika
+import psycopg
 import pytest
 from intersect_sdk_common import IntersectConfig, IntersectDataHandler
 from intersect_sdk_common.control_plane.messages.userspace import create_userspace_message_headers
@@ -22,6 +24,8 @@ from intersect_sdk_common.control_plane.messages.userspace import create_userspa
 ROOT = Path(__file__).parents[2]
 SYSTEM = 'registry-test-system'
 SERVICE = 'registry-test-service'
+
+RegisterService = Callable[[httpx.Client, str], str]
 
 ENV = {
     **os.environ,
@@ -151,37 +155,60 @@ def test_data_store() -> None:
         assert get_config(client, 'client', 'client-key').data_stores == config.data_stores
 
 
-REGISTER_SERVICE = """
-import sys
-from sqlmodel import Session, create_engine, select
-from intersect_registry_service.app.core.configuration_manager import ConfigurationManager
-from intersect_registry_service.app.core.environment import settings
-from intersect_registry_service.app.models import Broker, Service
-name = sys.argv.pop()
-with Session(create_engine(settings.postgres_url)) as session:
-    for old in session.exec(select(Service).where(Service.service_name == name)):
-        session.delete(old)
-    session.commit()
-    _, password = ConfigurationManager(settings).add_service(name)
-    service = Service(service_name=name, username='username', api_key='service-key')
-    session.add(Broker(broker_password=password, service=service))
-    session.commit()
-"""
+@pytest.fixture
+def register_service() -> Iterator[RegisterService]:
+    """Register a Service like users do, with the forms of the web UI. Returns the API key of the Service."""
+    with psycopg.connect(
+        host=ENV['POSTGRESQL_HOST'],
+        port=ENV['POSTGRESQL_PORT'],
+        user=ENV['POSTGRESQL_USERNAME'],
+        password=ENV['POSTGRESQL_PASSWORD'],
+        dbname=ENV['POSTGRESQL_DATABASE'],
+        autocommit=True,
+    ) as database:
+
+        def register(client: httpx.Client, name: str) -> str:
+            # names can only be registered once, and previous test runs used them as well
+            database.execute('DELETE FROM service WHERE service_name = %s', (name,))
+
+            # the UI uses secure cookies, which httpx would not send back to an HTTP server
+            cookies: dict[str, str] = {}
+
+            def request(method: str, path: str, **form: str) -> httpx.Response:
+                response = client.request(
+                    method,
+                    client.base_url.join(path),
+                    data=form,
+                    headers={
+                        'HX-Request': 'true',
+                        'Cookie': '; '.join(f'{key}={value}' for key, value in cookies.items()),
+                    },
+                )
+                assert response.status_code in {200, 303}, response.text
+                cookies.update(response.cookies)
+                return response
+
+            def submit(path: str, **form: str) -> httpx.Response:
+                token = re.search(r'name="csrf-token" value="(.+?)"', request('GET', path).text)
+                assert token, f'no form on {path}'
+                return request('POST', path, **form, **{'csrf-token': token[1]})
+
+            submit('/login', username='username', password='password')
+            row = submit('/', service_name=name).text
+            cells = re.findall(r'<td>([^<]+)</td>', row)
+            assert cells, row
+            assert cells[0] == name
+            return cells[2]
+
+        yield register
 
 
-def register_service(name: str) -> None:
-    subprocess.run(
-        [sys.executable, '-c', REGISTER_SERVICE.replace('sys.argv.pop()', repr(name))],
-        cwd=ROOT,
-        env=ENV,
-        check=True,
-    )
-
-
-def test_normal_mode_gives_credentials_which_the_broker_accepts() -> None:
+def test_normal_mode_gives_credentials_which_the_broker_accepts(
+    register_service: RegisterService,
+) -> None:
     with run_registry(8104) as client:
-        register_service(SERVICE)
-        service = get_config(client, 'service', 'service-key', service_name=SERVICE)
+        api_key = register_service(client, SERVICE)
+        service = get_config(client, 'service', api_key, service_name=SERVICE)
         sdk_client = get_config(client, 'client', 'client-key')
         assert service.service_name == SERVICE
         assert service.broker.username != sdk_client.broker.username
@@ -191,7 +218,7 @@ def test_normal_mode_gives_credentials_which_the_broker_accepts() -> None:
             assert config.broker.is_root is False
             broker_connection(config).close()
 
-        for name, key in ((SERVICE, 'wrong'), ('not-registered', 'service-key')):
+        for name, key in ((SERVICE, 'wrong'), ('not-registered', api_key)):
             response = client.get(
                 '/sdk/service_config', params={'service_name': name}, headers={'Authorization': key}
             )
@@ -201,13 +228,13 @@ def test_normal_mode_gives_credentials_which_the_broker_accepts() -> None:
 EXCHANGE = 'intersect-messages'
 
 
-def test_broker_permissions() -> None:
+def test_broker_permissions(register_service: RegisterService) -> None:
     """Do what the SDK does with the credentials we give it, and make sure that applications are isolated from each other."""
     service_name, other_name = 'registry-test-permissions', 'registry-test-other'
     with run_registry(8105) as client:
-        register_service(service_name)
-        register_service(other_name)
-        service = get_config(client, 'service', 'service-key', service_name=service_name)
+        api_key = register_service(client, service_name)
+        register_service(client, other_name)
+        service = get_config(client, 'service', api_key, service_name=service_name)
         sdk_client = get_config(client, 'client', 'client-key')
         service_topic = f'{SYSTEM}.{service_name}'
         client_topic = f'{SYSTEM}.{sdk_client.service_name}'
